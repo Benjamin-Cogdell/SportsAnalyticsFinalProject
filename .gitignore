@@ -1,0 +1,13 @@
+*.csv
+.Renviron
+.Rhistory
+.RData
+.Rproj.user/
+*.rds
+*.csv
+data/
+.DS_Store
+~$*
+.Renviron
+.Rhistory
+.RData

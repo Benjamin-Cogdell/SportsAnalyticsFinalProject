@@ -1,0 +1,975 @@
+---
+title: "Final Modeling"
+author: "Benjamin Cogdell"
+format:
+  html:
+    toc: true
+    embed-resources: true
+editor: visual
+execute:
+  warning: false
+  message: false
+---
+
+# Setup
+
+```{r}
+library(tidymodels)
+library(tidyverse)
+library(glmnet)
+library(tictoc)
+library(finetune)
+library(future)
+library(slider)
+library(BradleyTerry2)
+library(doParallel)
+library(bayesplot)
+library(rstanarm)
+
+
+batting_df <- read_csv("/Users/benjamincogdell/Documents/6341/Final_Project/data/cogdell_college_batting_history_all.csv")
+
+pitching_df <- read_csv("/Users/benjamincogdell/Documents/6341/Final_Project/data/cogdell_college_pitching_history_all.csv")
+```
+
+## Standardizing NA's
+
+### Hitters
+
+```{r}
+batting_df <- batting_df |>
+  mutate(
+    across(c(Age, WT), ~ na_if(.x, 0)),
+    ht      = na_if(ht, "'"),
+    hsname  = na_if(hsname, "-"),
+    hsplace = na_if(hsplace, "--,--"),
+    ht_in   = as.numeric(str_extract(ht, "(?<=')\\d+")) * 12 + as.numeric(str_extract(ht, "(?<=-)\\d+"))
+  )
+```
+
+### Pitchers
+
+```{r}
+pitching_df <- pitching_df |>
+  mutate(
+    across(c(Age, WT), ~ na_if(.x, 0)),
+    ht      = na_if(ht, "'"),
+    hsname  = na_if(na_if(hsname, "-"), "0"),
+    hsplace = na_if(hsplace, "--,--"),
+    Throws  = toupper(Throws),
+    Throws  = if_else(Throws %in% c("R", "L"), Throws, NA_character_),
+      #adjust height, '6-2 -> 74
+    ht_in   = as.numeric(str_extract(ht, "(?<=')\\d+")) * 12 + as.numeric(str_extract(ht, "(?<=-)\\d+"))   
+  )
+```
+
+# Join MLB data into College data
+
+```{r}
+# Get players who made MLB from chadwick baseball package
+chad <- baseballr::chadwick_player_lu() |>
+  select(key_mlbam, mlb_played_first) |>
+  filter(!is.na(key_mlbam))
+
+# Join both datasets together, drop draft info since this model is a predraft tool
+batting_df <- batting_df |>
+  mutate(mlbid = as.integer(mlbid)) |>
+  left_join(chad, by = c("mlbid" = "key_mlbam")) |>
+  mutate(made_mlb = factor(if_else(!is.na(mlb_played_first), "yes", "no"),
+                           levels = c("yes", "no"))) |>
+  select(-mlbid) |>
+  group_by(playerid) |>
+  filter(max(year) <= 2020) |>    
+  ungroup()
+
+pitching_df <- pitching_df |>
+  mutate(mlbid = as.integer(mlbid)) |>
+  left_join(chad, by = c("mlbid" = "key_mlbam")) |>
+  mutate(made_mlb = factor(if_else(!is.na(mlb_played_first), "yes", "no"),
+                           levels = c("yes", "no"))) |>
+  select(-mlbid) |>
+  group_by(playerid) |>
+  filter(max(year) <= 2020) |>    
+  ungroup()
+```
+
+## Filtering Duplicate players
+
+### Hitters
+
+```{r}
+# exact duplicate rows
+nrow(batting_df) - nrow(distinct(batting_df))   # how many there are
+batting_df <- batting_df |> distinct()
+
+#merged IDs: more than 2 teams or more than 75 games in a single year
+suspect_bat <- batting_df |>
+  group_by(playerid, year) |>
+  summarise(n_teams = n(), G_yr = sum(G, na.rm = TRUE), .groups = "drop") |>
+  group_by(playerid) |>
+  filter(any(n_teams > 2 | G_yr > 75)) |>
+  distinct(playerid)
+
+batting_df |> semi_join(suspect_bat, by = "playerid") |> distinct(playerid, made_mlb) |> count(made_mlb)
+batting_df <- batting_df |> anti_join(suspect_bat, by = "playerid")
+```
+
+### Pitchers
+
+```{r}
+pitching_df <- pitching_df |> distinct()
+
+suspect_pitch <- pitching_df |>
+  group_by(playerid, year) |>
+  summarise(n_teams = n(), G_yr = sum(G, na.rm = TRUE), .groups = "drop") |>
+  group_by(playerid) |>
+  filter(any(n_teams > 2 | G_yr > 45)) |>
+  distinct(playerid)
+
+pitching_df |> semi_join(suspect_pitch, by = "playerid") |> distinct(playerid, made_mlb) |> count(made_mlb)
+pitching_df <- pitching_df |> anti_join(suspect_pitch, by = "playerid")
+```
+
+# Data Cleaning
+
+## Position
+
+```{r}
+batting_df <- batting_df |> mutate(
+    pos_group = case_when(
+      str_detect(posit, "^C")        ~ "C",
+      str_detect(posit, "SS|2B|3B")  ~ "MI_3B",
+      str_detect(posit, "1B")        ~ "1B",
+      str_detect(posit, "OF|CF|LF|RF") ~ "OF",
+      str_detect(posit, "IF")        ~ "IF",
+      .default = "Other"
+    ))
+```
+
+## Cleaning Class
+
+### Hitters
+
+```{r}
+batting_df <- batting_df |>
+  mutate(
+    class_clean = toupper(str_remove_all(class, "[^A-Za-z0-9]")),   # "Rs-Fr" -> "RSFR"
+    class_clean = case_when(
+      class_clean %in% c("FR", "SO", "JR", "SR")    ~ class_clean,
+      str_detect(class_clean, "^RS?(FR|SO|JR|SR)$") ~ paste0("RS-", str_sub(class_clean, -2)),
+      str_detect(class_clean, "^(GR|5|6)")          ~ "GR",           # grad / 5th / 6th year
+      .default = NA_character_                                         # RS alone, junk, unknown
+    )
+  )
+
+batting_df |> count(class_clean, sort = TRUE)   
+```
+
+### Pitchers
+
+```{r}
+pitching_df <- pitching_df |>
+  mutate(
+    class_clean = toupper(str_remove_all(class, "[^A-Za-z0-9]")),
+    class_clean = case_when(
+      class_clean %in% c("FR", "SO", "JR", "SR")    ~ class_clean,
+      str_detect(class_clean, "^RS?(FR|SO|JR|SR)$") ~ paste0("RS-", str_sub(class_clean, -2)),
+      str_detect(class_clean, "^(GR|5|6)")          ~ "GR",
+      .default = NA_character_
+    )
+  ) |>
+  group_by(playerid) |>
+  mutate(season_num = dense_rank(year)) |>
+  ungroup()
+```
+
+## Imputing Age
+
+### Hitters
+
+```{r}
+batting_df |>
+  filter(!is.na(class), is.na(class_clean)) |>
+  count(class, sort = TRUE)
+
+age_lookup <- batting_df |>
+  filter(!is.na(Age), !is.na(class_clean)) |>
+  group_by(class_clean, Level) |>
+  summarise(age_med = median(Age), n = n(), .groups = "drop") |>
+  filter(n >= 20)   # skip combos with too few real ages to trust
+
+age_lookup_class <- batting_df |>
+  filter(!is.na(Age), !is.na(class_clean)) |>
+  group_by(class_clean) |>
+  summarise(age_med_cls = median(Age), .groups = "drop")
+
+batting_df <- batting_df |>
+  left_join(age_lookup |> select(class_clean, Level, age_med), by = c("class_clean", "Level")) |>
+  left_join(age_lookup_class, by = "class_clean") |>
+  mutate(Age = coalesce(Age, age_med, age_med_cls)) |>
+  select(-age_med, -age_med_cls)
+
+sum(is.na(batting_df$Age)) 
+
+batting_df <- batting_df |> filter(!is.na(Age))
+```
+
+### Pitchers
+
+```{r}
+age_lookup <- pitching_df |>
+  filter(!is.na(Age), !is.na(class_clean)) |>
+  group_by(class_clean, Level) |>
+  summarise(age_med = median(Age), n = n(), .groups = "drop") |>
+  filter(n >= 20)
+
+age_lookup_class <- pitching_df |>
+  filter(!is.na(Age), !is.na(class_clean)) |>
+  group_by(class_clean) |>
+  summarise(age_med_cls = median(Age), .groups = "drop")
+
+age_lookup_season <- pitching_df |>
+  filter(!is.na(Age)) |>
+  group_by(Level, season_num) |>
+  summarise(age_med_sn = median(Age), .groups = "drop")
+
+pitching_df <- pitching_df |>
+  left_join(age_lookup |> select(class_clean, Level, age_med), by = c("class_clean", "Level")) |>
+  left_join(age_lookup_class, by = "class_clean") |>
+  left_join(age_lookup_season, by = c("Level", "season_num")) |>
+  mutate(Age = coalesce(Age, age_med, age_med_cls, age_med_sn)) |>
+  select(-age_med, -age_med_cls, -age_med_sn)
+
+# Drop the few rows with no age, handedness, or weight
+pitching_df <- pitching_df |> filter(!is.na(Age), !is.na(Throws), !is.na(WT))
+```
+
+## Export Data for App
+
+```{r}
+# app data: one row per player (most recent season), with draft info for the dashboard
+app_bat <- batting_df |>
+  group_by(playerid) |>
+  slice_max(year, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  transmute(playerid, name = paste(firstname, lastname), school = teamName, Level,
+            conference = leagueName, position = pos_group, last_year = year,
+            draft_year, draft_Round, draft_overall, Draft_Team, made_mlb, group = "Hitter")
+
+app_pitch <- pitching_df |>
+  group_by(playerid) |>
+  slice_max(year, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  transmute(playerid, name = paste(firstname, lastname), school = teamName, Level,
+            conference = leagueName, position = "P", last_year = year,
+            draft_year, draft_Round, draft_overall, Draft_Team, made_mlb, group = "Pitcher")
+
+app_players <- bind_rows(app_bat, app_pitch)
+saveRDS(app_players, "app_players.rds")
+
+# drop draft info before splitting, since the model is a pre-draft tool
+batting_df  <- batting_df  |> select(-draft_year, -draft_Round, -draft_overall, -Draft_Team, -mlb_played_first)
+pitching_df <- pitching_df |> select(-draft_year, -draft_Round, -draft_overall, -Draft_Team, -mlb_played_first)
+```
+
+## Create Spilts
+
+```{r}
+# Split into training and testing, as well as define our folds here 
+# split by player so the same player isn't in both train and test
+set.seed(6341)
+bat_split <- group_initial_split(batting_df, group = playerid, prop = 0.75, strata = made_mlb)
+bat_train <- training(bat_split)
+bat_test  <- testing(bat_split)
+
+pitch_split <- group_initial_split(pitching_df, group = playerid, prop = 0.75, strata = made_mlb)
+pitch_train <- training(pitch_split)
+pitch_test  <- testing(pitch_split)
+```
+
+# Feature Engineering
+
+## Hitters
+
+### Percentage Stats
+
+```{r}
+# Training Stats
+bat_train <- bat_train |>
+  mutate(
+    across(c(BB, IBB, HBP, SF, SH, SO, Dbl, Tpl, HR), ~ replace_na(.x, 0)),
+    PA     = AB + BB + HBP + SF + SH,
+    single = H - Dbl - Tpl - HR,
+    iso    = Slg - Bavg, # isolated power
+    bb_pct = BB / PA, #walk percentage
+    k_pct  = SO / PA, # Strikeout percentage
+    sb_rate  = if_else(SB + CS > 0, SB / (SB + CS), NA_real_),
+    sb_pa    = SB / PA,
+    # wOBA with standard (approximate MLB) linear weights
+    woba   = (0.69 * (BB - IBB) + 0.72 * HBP + 0.89 * single +
+              1.27 * Dbl + 1.62 * Tpl + 2.10 * HR) /
+             (AB + BB - IBB + SF + HBP)
+  ) |>
+  filter(AB >= 5)
+
+# Testing Stats
+
+bat_test <- bat_test |>
+  mutate(
+    across(c(BB, IBB, HBP, SF, SH, SO, Dbl, Tpl, HR), ~ replace_na(.x, 0)),
+    PA     = AB + BB + HBP + SF + SH,
+    single = H - Dbl - Tpl - HR,
+    iso    = Slg - Bavg, # isolated power
+    bb_pct = BB / PA, #walk percentage
+    k_pct  = SO / PA, # Strikeout percentage
+    sb_rate  = if_else(SB + CS > 0, SB / (SB + CS), NA_real_),
+    sb_pa    = SB / PA,
+    # wOBA with standard (approximate MLB) linear weights
+    woba   = (0.69 * (BB - IBB) + 0.72 * HBP + 0.89 * single +
+              1.27 * Dbl + 1.62 * Tpl + 2.10 * HR) /
+             (AB + BB - IBB + SF + HBP)
+  ) |>
+  filter(AB >= 5)
+```
+
+### Dependant Stats
+
+```{r}
+# conference-year baselines from training only
+lg_bat <- bat_train |>
+  group_by(leagueName, year) |>
+  summarise(lg_n    = n(),
+            lg_woba = weighted.mean(woba, PA, na.rm = TRUE),
+            lg_r_pa = sum(R, na.rm = TRUE) / sum(PA),
+            lg_obp  = weighted.mean(obp, PA, na.rm = TRUE),
+            lg_slg  = weighted.mean(Slg, AB, na.rm = TRUE),
+            .groups = "drop")
+
+age_base <- bat_train |>
+  group_by(class_clean, Level) |>
+  summarise(class_age = median(Age), .groups = "drop")
+
+add_league_stats <- function(df) {
+  df |>
+    left_join(lg_bat, by = c("leagueName", "year"))  |>
+    left_join(age_base, by = c("class_clean", "Level")) |>
+    mutate(
+      wrc_plus = 100 * ((woba - lg_woba) / 1.2 + lg_r_pa) / lg_r_pa,   # 1.2 = wOBA scale
+      ops_plus = 100 * (obp / lg_obp + Slg / lg_slg - 1),
+      age_vs_class = Age - class_age,
+      across(where(is.numeric), ~ if_else(is.infinite(.x), NA_real_, .x))
+    ) |>
+    select(-starts_with("lg_"), -class_age)
+}
+
+bat_train <- add_league_stats(bat_train)
+bat_test  <- add_league_stats(bat_test)
+```
+
+### Year over Year Improvement
+
+```{r}
+bat_train <- bat_train |>
+  arrange(playerid, year) |>
+  group_by(playerid) |>
+  mutate(
+    prev_woba   = lag(woba),
+    woba_change = woba - lag(woba),
+    prev_k_pct  = lag(k_pct)
+  ) |>
+  ungroup()
+
+
+bat_test <- bat_test |>
+  arrange(playerid, year) |>
+  group_by(playerid) |>
+  mutate(
+    prev_woba   = lag(woba),
+    woba_change = woba - lag(woba),
+    prev_k_pct  = lag(k_pct)
+  ) |>
+  ungroup()
+```
+
+## Pitchers
+
+### Percentage Stats
+
+```{r}
+# Training Stats
+pitch_train <- pitch_train |>
+  mutate(
+    across(c(BB, IBB, SO, HR, hb, H, ER, GS, WP), ~ replace_na(.x, 0)),
+    IP_true  = floor(IP) + (IP %% 1) * 10 / 3, #Standardize innings (42.2 is 42.667)
+    BF       = 3 * IP_true + H + BB + hb,        # batters faced
+    k_pct    = SO / BF, # Strikeout percentage
+    bb_pct   = BB / BF, # walk percentage
+    k_bb_pct = k_pct - bb_pct,
+    hr_pct   = HR / BF,
+    fip_core = (13 * HR + 3 * (BB + hb) - 2 * SO) / IP_true,   # FIP before league constant
+    gs_share = GS / G, # starter vs reliever
+    ip_per_g = IP_true / G,
+    pitcher_only = posit == "P" # vs position players who pitched
+  ) |>
+  filter(IP_true >= 10)
+
+# Testing Stats
+pitch_test <- pitch_test |>
+  mutate(
+    across(c(BB, IBB, SO, HR, hb, H, ER, GS, WP), ~ replace_na(.x, 0)),
+    IP_true  = floor(IP) + (IP %% 1) * 10 / 3, #Standardize innings (42.2 is 42.667)
+    BF       = 3 * IP_true + H + BB + hb, # batters faced 
+    k_pct    = SO / BF, # Strikeout percentage
+    bb_pct   = BB / BF, # walk percentage
+    k_bb_pct = k_pct - bb_pct,
+    hr_pct   = HR / BF,
+    fip_core = (13 * HR + 3 * (BB + hb) - 2 * SO) / IP_true, # FIP before league constant
+    gs_share = GS / G, # starter vs reliever
+    ip_per_g = IP_true / G,
+    pitcher_only = posit == "P" # vs position players who pitched
+  ) |>
+  filter(IP_true >= 10)
+```
+
+### Dependant Stats
+
+```{r}
+lg_pitch <- pitch_train |>
+  group_by(leagueName, year) |>
+  summarise(lg_era      = 9 * sum(ER) / sum(IP_true),
+            lg_fip_core = sum(13 * HR + 3 * (BB + hb) - 2 * SO) / sum(IP_true),
+            lg_k_pct    = sum(SO) / sum(BF),
+            lg_bb_pct   = sum(BB) / sum(BF),
+            .groups = "drop")
+
+# typical age for each class and level, from training only
+pitch_age_base <- pitch_train |>
+  group_by(class_clean, Level) |>
+  summarise(class_age = median(Age), .groups = "drop")
+
+add_league_stats_pitch <- function(df) {
+  df |>
+    left_join(lg_pitch, by = c("leagueName", "year")) |>
+    left_join(pitch_age_base, by = c("class_clean", "Level")) |>
+    mutate(
+      fip          = fip_core + (lg_era - lg_fip_core),   # adds league FIP constant
+      fip_minus    = 100 * fip / lg_era,                  # 100 = average, lower is better
+      era_minus    = 100 * (9 * ER / IP_true) / lg_era,   # 100 = average, lower is better
+      k_pct_plus   = 100 * k_pct / lg_k_pct,              # 100 = average, higher is better
+      bb_pct_plus  = 100 * bb_pct / lg_bb_pct,            # 100 = average, lower is better
+      age_vs_class = Age - class_age                      # negative = young for his class
+    ) |>
+    select(-starts_with("lg_"), -class_age)
+}
+
+pitch_train <- add_league_stats_pitch(pitch_train)
+pitch_test  <- add_league_stats_pitch(pitch_test)
+```
+
+### Year over Year Improvement
+
+```{r}
+pitch_train <- pitch_train |>
+  arrange(playerid, year) |>
+  group_by(playerid) |>
+  mutate(
+    prev_k_bb_pct = lag(k_bb_pct),
+    k_bb_change   = k_bb_pct - lag(k_bb_pct),
+    prev_fip_core = lag(fip_core)
+  ) |>
+  ungroup()
+
+pitch_test <- pitch_test |>
+  arrange(playerid, year) |>
+  group_by(playerid) |>
+  mutate(
+    prev_k_bb_pct = lag(k_bb_pct),
+    k_bb_change   = k_bb_pct - lag(k_bb_pct),
+    prev_fip_core = lag(fip_core)
+  ) |>
+  ungroup()
+```
+
+# Create Folds
+
+```{r}
+# made after feature engineering so the folds include the new columns
+set.seed(6341)
+hit_folds   <- group_vfold_cv(bat_train,   group = playerid, v = 10, strata = made_mlb)
+pitch_folds <- group_vfold_cv(pitch_train, group = playerid, v = 10, strata = made_mlb)
+```
+
+# Recreate Splits
+
+```{r}
+# split object from the feature-engineered train/test, for last_fit()
+pitch_split_fe <- make_splits(pitch_train, pitch_test)
+hit_split_fe   <- make_splits(bat_train, bat_test)
+```
+
+# Recipes
+
+## Hitting Recipe
+
+```{r}
+bat_rec <- recipe(made_mlb ~ ., data = bat_train) |>
+  update_role(playerid, new_role = "id") |>
+  step_rm(year, teamName, LeagueAbbr, lastname, firstname, ht, borndate,
+          Place, hsname, hsplace, posit, class) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_unknown(all_nominal_predictors()) |>                 # NA categories -> "unknown"
+  step_other(all_nominal_predictors(), threshold = 0.01) |>  # lump rare conferences/states
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors()) |>
+  step_normalize(all_numeric_predictors())
+```
+
+### Pitching Recipe
+
+```{r}
+pitch_rec <- recipe(made_mlb ~ ., data = pitch_train) |>
+  update_role(playerid, new_role = "id") |>
+  step_rm(year, teamName, LeagueAbbr, lastname, firstname, ht, borndate,
+          Place, hsname, hsplace, posit, class) |>
+  step_mutate(pitcher_only = as.integer(pitcher_only)) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_unknown(all_nominal_predictors()) |>
+  step_other(all_nominal_predictors(), threshold = 0.01) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors()) |>
+  step_normalize(all_numeric_predictors())
+```
+
+# Modeling
+
+```{r}
+mlb_metrics <- metric_set(roc_auc, pr_auc, brier_class)
+```
+
+## Baseline logistic Regression
+
+### Hitting
+
+```{r}
+lr_spec <- logistic_reg() |> set_engine("glm")
+mets <- metric_set(roc_auc, accuracy)
+
+hit_wf <- workflow() |> add_recipe(bat_rec) |> add_model(lr_spec)
+
+hit_cv <- fit_resamples(hit_wf, hit_folds, metrics = mlb_metrics)
+collect_metrics(hit_cv)       # training (10-fold CV) AUC / accuracy
+
+hit_final <- last_fit(hit_wf, hit_split_fe, metrics = mlb_metrics)
+collect_metrics(hit_final)    # test AUC / accuracy
+```
+
+### Pitching
+
+```{r}
+lr_spec <- logistic_reg() |> set_engine("glm")
+mets <- metric_set(roc_auc, accuracy)
+
+pitch_wf <- workflow() |> add_recipe(pitch_rec) |> add_model(lr_spec)
+
+pitch_cv <- fit_resamples(pitch_wf, pitch_folds, metrics = mlb_metrics)
+collect_metrics(pitch_cv)       # training (10-fold CV) AUC / accuracy
+
+pitch_final <- last_fit(pitch_wf, pitch_split_fe, metrics = mlb_metrics)
+collect_metrics(pitch_final)    # test AUC / accuracy
+```
+
+## Random Forest
+
+### Hitting
+
+```{r}
+#model
+hit_rf_model <- rand_forest(trees = 1000, min_n = tune(), mtry = tune()) |> 
+                    set_mode("classification") |> 
+                    set_engine("ranger", importance = "impurity")
+
+hit_rf_wflow <- workflow() |> 
+  add_model(hit_rf_model) |> 
+  add_recipe(bat_rec)
+
+hit_juice <- juice(prep(bat_rec))
+
+
+##Since the upper limit of mtry is dependent on the data, we have to give R our processed data
+rf_param <- extract_parameter_set_dials(hit_rf_model) |>
+              finalize(hit_juice |> select(-made_mlb, -playerid))
+
+glh_rf <- grid_space_filling(rf_param, size=20, type = "max_entropy")
+glh_rf
+
+ncores <- 11
+cl <- makeCluster(ncores)
+registerDoParallel(cl)
+#Tune the model
+ hit_rf_tune <- tune_grid(
+   hit_rf_wflow,
+   resamples = hit_folds,
+   grid = glh_rf,
+   metrics = mlb_metrics
+   )
+stopCluster(cl)
+
+##Display the best combination of tuning parameters for a specified metric
+hit_rf_tune |> show_best(metric = "roc_auc")
+
+hit_rf_tune |> autoplot()
+
+#Extract the best tuning parameter combination
+hit_rf_param <- hit_rf_tune |> select_best(metric = "roc_auc")
+#Finalize our models
+hit_rf_model2 <- finalize_model(hit_rf_model, hit_rf_param)
+
+#Note that we need to update our workflow
+hit_rf_wflow2 <- hit_rf_wflow |>
+  update_model(hit_rf_model2)
+
+##Since we have a training/test split, we use last_fit to get predictions on the test data
+hit_rf_last <- last_fit(hit_rf_wflow2, hit_split_fe, 
+			              metrics = mlb_metrics)
+
+hit_rf_last |> collect_metrics()
+```
+
+### Pitching
+
+```{r}
+#model
+pitch_rf_model <- rand_forest(trees = 1000, min_n = tune(), mtry = tune()) |> 
+                    set_mode("classification") |> 
+                    set_engine("ranger", importance = "impurity")
+
+pitch_rf_wflow <- workflow() |> 
+  add_model(pitch_rf_model) |> 
+  add_recipe(pitch_rec)
+
+pitch_juice <- juice(prep(pitch_rec))
+
+
+##Since the upper limit of mtry is dependent on the data, we have to give R our processed data
+rf_param <- extract_parameter_set_dials(pitch_rf_model) |>
+              finalize(pitch_juice |> select(-made_mlb, -playerid))
+
+glh_rf <- grid_space_filling(rf_param, size=20, type = "max_entropy")
+glh_rf
+
+ncores <- 11
+cl <- makeCluster(ncores)
+registerDoParallel(cl)
+#Tune the model
+ pitch_rf_tune <- tune_grid(
+   pitch_rf_wflow,
+   resamples = pitch_folds,
+   grid = glh_rf,
+   metrics = mlb_metrics
+   )
+stopCluster(cl)
+
+##Display the best combination of tuning parameters for a specified metric
+pitch_rf_tune |> show_best(metric = "roc_auc")
+
+pitch_rf_tune |> autoplot()
+
+#Extract the best tuning parameter combination
+pitch_rf_param <- pitch_rf_tune |> select_best(metric = "roc_auc")
+
+#Finalize our models
+hit_rf_model2 <- finalize_model(pitch_rf_model, pitch_rf_param)
+
+#Note that we need to update our workflow
+pitch_rf_wflow2 <- pitch_rf_wflow |>
+  update_model(hit_rf_model2)
+
+##Since we have a training/test split, we use last_fit to get predictions on the test data
+pitch_rf_last <- last_fit(pitch_rf_wflow2, pitch_split_fe, 
+			              metrics = mlb_metrics)
+
+pitch_rf_last |> collect_metrics()
+```
+
+## XGBoost
+
+### Hitters
+
+```{r}
+hit_boost_model <- boost_tree(
+  mode = "classification", #For Classification 
+  mtry = tune(),
+  trees = 1000, #Just the max, if early stopping isnt used
+  min_n = tune(),
+  tree_depth = tune(),
+  learn_rate = tune(),
+  loss_reduction = tune(),
+  sample_size = tune(),
+  stop_iter = tune()) |>
+  set_engine(
+    "xgboost",
+    objective = "binary:logistic",  #since its a yes/no outcome
+    validation = 0.1, # holds out 10% of the early stopping observations to check quality
+    nthread = 1  #we already max out the cores so we dont need multiple threads per core
+  )
+
+hit_xgb_wf <- workflow() |> 
+  add_recipe(bat_rec) |>         
+  add_model(hit_boost_model)
+
+hit_boost_param <- extract_parameter_set_dials(hit_boost_model) |> 
+  update(
+    stop_iter = stop_iter(c(10, 50))
+  ) |>
+  finalize(juice(prep(bat_rec)) |> select(-made_mlb, -playerid)) #drop outcome, and id 
+
+glh_hit_boost <- grid_space_filling(
+  hit_boost_param,
+  size = 20,  #lots of candiates
+  type = "latin_hypercube"
+)
+
+future::plan("multisession")
+
+ctrl <- control_grid(allow_par = TRUE)
+
+hit_xgb_tune <- tune_grid(
+  hit_xgb_wf,
+  resamples = hit_folds, 
+  grid = glh_hit_boost,
+  metrics = mlb_metrics, 
+  control = ctrl
+)
+
+saveRDS(hit_xgb_tune, "hit_xgb_tune.rds") 
+
+hit_xgb_param <- hit_xgb_tune |> select_best(metric = "roc_auc")# best on ROC
+hit_xgb_param
+
+hit_xgb_tune |> show_best(metric = "roc_auc")  
+
+hit_xgb_model2 <- finalize_model(hit_boost_model, hit_xgb_param)
+
+hit_xgb_wflow2 <- hit_xgb_wf |>
+  update_model(hit_xgb_model2)
+
+hit_xgb_last <- last_fit(hit_xgb_wflow2, hit_split_fe, metrics = mlb_metrics)  # feature-engineered train/test split
+
+hit_xgb_last |> collect_metrics()
+```
+
+### Pitchers
+
+```{r}
+pitch_boost_model <- boost_tree(
+  mode = "classification", #For Classification 
+  mtry = tune(),
+  trees = 1000, #Just the max, if early stopping isnt used
+  min_n = tune(),
+  tree_depth = tune(),
+  learn_rate = tune(),
+  loss_reduction = tune(),
+  sample_size = tune(),
+  stop_iter = tune()) |>
+  set_engine(
+    "xgboost",
+    objective = "binary:logistic",  #since its a yes/no outcome
+    validation = 0.1, # holds out 10% of the early stopping observations to check quality
+    nthread = 1  #we already max out the cores so we dont need multiple threads per core
+  )
+
+
+pitch_xgb_wf <- workflow() |> 
+  add_recipe(pitch_rec) |>         
+  add_model(pitch_boost_model)
+
+pitch_boost_param <- extract_parameter_set_dials(pitch_boost_model) |> 
+  update(
+    stop_iter = stop_iter(c(10, 50))
+  ) |>
+  finalize(juice(prep(pitch_rec)) |> select(-made_mlb, -playerid)) #drop outcome, and id 
+
+glh_pitch_boost <- grid_space_filling(
+  pitch_boost_param,
+  size = 20,  #lots of candiates
+  type = "latin_hypercube"
+)
+
+future::plan("multisession")
+
+ctrl <- control_grid(allow_par = TRUE)
+
+pitch_xgb_tune <- tune_grid(
+  pitch_xgb_wf,
+  resamples = pitch_folds, 
+  grid = glh_pitch_boost,
+  metrics = mlb_metrics, 
+  control = ctrl
+)
+
+saveRDS(pitch_xgb_tune, "pitch_xgb_tune.rds") 
+
+pitch_xgb_param <- pitch_xgb_tune |> select_best(metric = "roc_auc")# best on ROC
+pitch_xgb_param
+
+pitch_xgb_tune |> show_best(metric = "roc_auc")  
+
+pitch_xgb_model2 <- finalize_model(pitch_boost_model, pitch_xgb_param)
+
+pitch_xgb_wflow2 <- pitch_xgb_wf |>
+  update_model(pitch_xgb_model2)
+
+pitch_xgb_last <- last_fit(pitch_xgb_wflow2, pitch_split_fe, metrics = mlb_metrics)  # feature-engineered train/test split
+
+pitch_xgb_last |> collect_metrics()
+```
+
+## Bayesian Models
+
+new Bayes only recipe since its stricter on covariance threshold, and no NA's so we must impute
+
+```{r}
+options(mc.cores = 4)
+hit_bayes_rec <- recipe(made_mlb ~ wrc_plus + iso + bb_pct + k_pct + sb_pa + age_vs_class +
+                          ht_in + WT + Level + pos_group + leagueName,
+                        data = bat_train) |>
+  step_impute_median(all_numeric_predictors()) |> # stan drops rows with NAs
+  step_unknown(Level, pos_group) |>  # NA categories -> "unknown" instead of dropped rows
+  step_normalize(all_numeric_predictors()) |> #Otherwise Log probability evaluates to log(0), i.e. negative infinity.
+  step_mutate(across(where(is.numeric), ~ pmin(pmax(.x, -5), 5))) |>  # cap extreme values at +/- 5 SD otherwise "error occurred during calling the sampler; sampling not done"
+  prep()
+
+pitch_bayes_rec <- recipe(made_mlb ~ k_bb_pct + k_pct + bb_pct + fip_minus + gs_share +
+                            IP_true + age_vs_class + ht_in + WT + Throws + Level + leagueName,
+                          data = pitch_train) |>
+  step_impute_median(all_numeric_predictors()) |> # stan drops rows with NAs
+  step_unknown(Throws, Level) |>  # NA categories -> "unknown" instead of dropped rows
+  step_normalize(all_numeric_predictors()) |> #Otherwise Log probability evaluates to log(0), i.e. negative infinity.
+  step_mutate(across(where(is.numeric), ~ pmin(pmax(.x, -5), 5))) |>  # cap extreme values at +/- 5 SD otherwise "error occurred during calling the sampler; sampling not done"
+  prep()
+```
+
+Since Bayesian needs 0/1 outcome
+
+```{r}
+hit_bayes_train <- bake(hit_bayes_rec, new_data = NULL) |>
+  mutate(made_mlb_fct = made_mlb, made_mlb = as.integer(made_mlb == "yes"))
+hit_bayes_test  <- bake(hit_bayes_rec, new_data = bat_test) |>
+  mutate(made_mlb_fct = made_mlb, made_mlb = as.integer(made_mlb == "yes"))
+
+pitch_bayes_train <- bake(pitch_bayes_rec, new_data = NULL) |>
+  mutate(made_mlb_fct = made_mlb, made_mlb = as.integer(made_mlb == "yes"))
+pitch_bayes_test  <- bake(pitch_bayes_rec, new_data = pitch_test) |>
+  mutate(made_mlb_fct = made_mlb, made_mlb = as.integer(made_mlb == "yes"))
+```
+
+### Hitters
+
+```{r}
+hit_bayes_fit <- stan_glmer(
+  made_mlb ~ wrc_plus + iso + bb_pct + k_pct + sb_pa + age_vs_class +
+             ht_in + WT + Level + pos_group + (1 + wrc_plus | leagueName),
+  data = hit_bayes_train,
+  family = binomial(),
+  chains = 4, iter = 2000, seed = 6341
+)
+```
+
+### Pitchers
+
+```{r}
+pitch_bayes_fit <- stan_glmer(
+  made_mlb ~ k_bb_pct + k_pct + bb_pct + fip_minus + gs_share +
+             IP_true + age_vs_class + ht_in + WT + Throws + Level + (1 + k_bb_pct | leagueName),
+  data = pitch_bayes_train,
+  family = binomial(),
+  chains = 4, iter = 2000, seed = 6341
+)
+```
+
+### Predictions
+
+```{r}
+hit_bayes_test <- hit_bayes_test |>
+  mutate(.pred_yes = apply(posterior_epred(hit_bayes_fit, newdata = hit_bayes_test), 2, mean))
+
+pitch_bayes_test <- pitch_bayes_test |>
+  mutate(.pred_yes = apply(posterior_epred(pitch_bayes_fit, newdata = pitch_bayes_test), 2, mean))
+
+hit_bayes_test   |> mlb_metrics(truth = made_mlb_fct, .pred_yes)
+pitch_bayes_test |> mlb_metrics(truth = made_mlb_fct, .pred_yes)
+
+```
+
+# Model Compareson
+
+```{r}
+# Test-set metrics for every model, hitters and pitchers
+model_results <- bind_rows(
+  # ---- Hitters ----
+  collect_metrics(hit_final)    |> mutate(model = "Logistic", group = "Hitters"),
+  collect_metrics(hit_rf_last)  |> mutate(model = "RF",       group = "Hitters"),
+  collect_metrics(hit_xgb_last) |> mutate(model = "XGBoost",  group = "Hitters"),
+  # Bayes and TabPFN are scored from their saved test predictions
+  hit_bayes_test |> mlb_metrics(truth = made_mlb_fct, .pred_yes) |>
+    mutate(model = "Bayes", group = "Hitters"),
+  readRDS("hit_tabpfn_test_preds.rds") |> mlb_metrics(truth = made_mlb, .pred_yes) |>
+    mutate(model = "TabPFN", group = "Hitters"),
+
+  # ---- Pitchers ----
+  collect_metrics(pitch_final)    |> mutate(model = "Logistic", group = "Pitchers"),
+  collect_metrics(pitch_rf_last)  |> mutate(model = "RF",       group = "Pitchers"),
+  collect_metrics(pitch_xgb_last) |> mutate(model = "XGBoost",  group = "Pitchers"),
+  pitch_bayes_test |> mlb_metrics(truth = made_mlb_fct, .pred_yes) |>
+    mutate(model = "Bayes", group = "Pitchers"),
+  readRDS("pitch_tabpfn_test_preds.rds") |> mlb_metrics(truth = made_mlb, .pred_yes) |>
+    mutate(model = "TabPFN", group = "Pitchers")
+) |>
+  # one row per model, one column per metric
+  select(group, model, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate) |>
+  # best model first within each group
+  arrange(group, desc(roc_auc))
+
+model_results
+
+saveRDS(model_results, "model_results.rds")   # keep for the slides and the app
+```
+
+# Saving Everything
+
+## Models for the Shiny App
+
+Since this will have to run locally not on m3 we need a sample
+
+```{r}
+# TabPFN context for the app: stratified sample of training rows (CPU limit is ~5,000)
+set.seed(6341)
+hit_context   <- bat_train   |> slice_sample(prop = 5000 / nrow(bat_train),   by = made_mlb)
+pitch_context <- pitch_train |> slice_sample(prop = 5000 / nrow(pitch_train), by = made_mlb)
+saveRDS(hit_context, "hit_context.rds")
+saveRDS(pitch_context, "pitch_context.rds")
+```
+
+## Data
+
+```{r}
+saveRDS(bat_train, "bat_train.rds");     saveRDS(bat_test, "bat_test.rds")
+saveRDS(pitch_train, "pitch_train.rds"); saveRDS(pitch_test, "pitch_test.rds")
+saveRDS(hit_folds, "bat_folds.rds");     saveRDS(pitch_folds, "pitch_folds.rds")
+
+saveRDS(hit_cv, "hit_lr_cv.rds")
+saveRDS(hit_final, "hit_lr_last.rds")
+saveRDS(pitch_cv, "pitch_lr_cv.rds")
+saveRDS(pitch_final, "pitch_lr_last.rds")
+
+saveRDS(hit_xgb_tune, "hit_xgb_tune.rds")
+saveRDS(hit_xgb_last, "hit_xgb_last.rds")
+saveRDS(pitch_xgb_tune, "pitch_xgb_tune.rds")
+saveRDS(pitch_xgb_last, "pitch_xgb_last.rds")
+
+saveRDS(hit_bayes_fit, "hit_bayes_fit.rds")
+saveRDS(pitch_bayes_fit, "pitch_bayes_fit.rds")
+saveRDS(hit_bayes_test, "hit_bayes_preds.rds")
+saveRDS(pitch_bayes_test, "pitch_bayes_preds.rds")
+```
