@@ -10,14 +10,13 @@ id = "01a2626f-2e2d-569b-7dc9-b19c511a415a"
 dashboard_url = "https://connect.posit.cloud/benjamincogdell/content/01a2626f-2e2d-569b-7dc9-b19c511a415a"
 direct_url = "https://01a2626f-2e2d-569b-7dc9-b19c511a415a.share.connect.posit.cloud"
 logs_url = "https://connect.posit.cloud/benjamincogdell/content/01a2626f-2e2d-569b-7dc9-b19c511a415a/history"
-deployed_at = "2026-12-11T02:28:02.030Z"
-bundle_id = "01a262ed-c8ec-c45b-9f19-2f50e889fa48"
+deployed_at = "2026-12-11T02:54:43.558Z"
 files = [
     ".posit/publish/Final Project Dashboard-FNKS.toml",
     ".posit/publish/deployments/deployment-0EOG.toml",
     "RDS files/app_players.rds",
-    "RDS files/hit_context.rds",
-    "RDS files/pitch_context.rds",
+    "RDS files/hit_xgb_fit.rds",
+    "RDS files/pitch_xgb_fit.rds",
     "app.R",
     "example_hitters.csv",
     "example_pitchers.csv",
@@ -37,10 +36,10 @@ files = [
     "/.posit/publish/Final Project Dashboard-FNKS.toml",
     "/.posit/publish/deployments/deployment-0EOG.toml",
     "/RDS files/app_players.rds",
+    "/RDS files/hit_xgb_fit.rds",
+    "/RDS files/pitch_xgb_fit.rds",
     "/example_hitters.csv",
     "/example_pitchers.csv",
-    "/RDS files/hit_context.rds",
-    "/RDS files/pitch_context.rds",
     "/renv.lock",
 ]
 validate = true
@@ -4362,4 +4361,9 @@ needs_compilation = "yes"
 author = "Hadley Wickham [cre] (ORCID: <https://orcid.org/0000-0003-4757-117X>), Shawn Garbett [ctb] (ORCID: <https://orcid.org/0000-0003-4079-5621>), Jeremy Stephens [aut, ctb], Kirill Simonov [aut], Yihui Xie [ctb] (ORCID: <https://orcid.org/0000-0003-0645-5666>), Zhuoer Dong [ctb], Jeffrey Horner [ctb], reikoch [ctb], Will Beasley [ctb] (ORCID: <https://orcid.org/0000-0002-5613-5006>), Brendan O'Connor [ctb], Michael Quinn [ctb], Charlie Gao [ctb], Gregory R. Warnes [ctb], Zhian N. Kamvar [ctb]"
 maintainer = "Hadley Wickham <hadley@posit.co>"
 repository = "CRAN"
+
+[deployment_error]
+code = "unknown"
+message = "Unexpected response from the server (409: {\"error\":\"Content 01a2626f-2e2d-569b-7dc9-b19c511a415a is marked for deletion.\",\"error_type\":\"resource_pending_deletion\",\"error_args\":null})"
+operation = "publish"
 

@@ -10,10 +10,10 @@ files = [
     "/.posit/publish/Final Project Dashboard-FNKS.toml",
     "/.posit/publish/deployments/deployment-0EOG.toml",
     "/RDS files/app_players.rds",
+    "/RDS files/hit_xgb_fit.rds",
+    "/RDS files/pitch_xgb_fit.rds",
     "/example_hitters.csv",
     "/example_pitchers.csv",
-    "/RDS files/hit_context.rds",
-    "/RDS files/pitch_context.rds",
     "/renv.lock",
 ]
 validate = true

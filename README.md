@@ -4,7 +4,7 @@
 
 Video: https://smu.hosted.panopto.com/Panopto/Pages/Viewer.aspx?id=69df764b-e864-4f74-94a9-b51d0015b743
 
-Website:
+Website: https://01a26309-feb2-374a-5f2f-bb188f84a4cb.share.connect.posit.cloud/
 
 ## Files
 
