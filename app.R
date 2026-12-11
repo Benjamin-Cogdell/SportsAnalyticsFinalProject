@@ -3,7 +3,10 @@ library(dplyr) # data wrangling (filter, mutate, count)
 library(plotly) # interactive charts
 library(reactable) # interactive, searchable tables
 library(bslib) # Bootstrap themes, used for the SMU colors and fonts
-library(tabpfn) # TabPFN model for the Predict Players tab (runs Python behind the scenes)
+library(workflows) # saved XGBoost workflows (recipe + model) for the Predict Players tab
+library(recipes) # needed to apply the saved recipe to uploaded players
+library(parsnip) # needed to predict with the saved model
+library(xgboost) # the XGBoost engine behind the saved model
 library(readr) # reads the uploaded CSV
 
 # ---- SMU theme ----
@@ -32,39 +35,31 @@ fr <- readRDS("RDS files/app_players.rds") |> # load the player data saved from 
          drafted     = !is.na(draft_round), # TRUE if the player has a draft round
          conference  = ifelse(is.na(conference), "Other", conference)) # missing conference -> "Other"
 
-# ---- TabPFN setup for the Predict Players tab ----
+# ---- XGBoost setup for the Predict Players tab ----
 
-# columns that identify a player but aren't predictors (same list as the M3 scripts)
-id_cols <- c("playerid", "year", "teamName", "LeagueAbbr", "lastname", "firstname",
-             "ht", "borndate", "Place", "hsname", "hsplace", "posit", "class")
+# fitted XGBoost workflows (recipe + tuned model) saved from Final_Modeling.qmd;
+# these are pure R, so the app deploys to Posit Connect without Python
+hit_xgb_fit   <- readRDS("RDS files/hit_xgb_fit.rds") # hitter model
+pitch_xgb_fit <- readRDS("RDS files/pitch_xgb_fit.rds") # pitcher model
 
-# TabPFN compares new players to these training rows; a Mac CPU can handle about 5,000,
-# so these are stratified samples of the training data saved in Final_Modeling.qmd
-hit_context   <- readRDS("RDS files/hit_context.rds") # 5,000 training hitter-seasons
-pitch_context <- readRDS("RDS files/pitch_context.rds") # 5,000 training pitcher-seasons
+# the column names and types each model was trained on (no data, just the "shape")
+hit_ptype   <- extract_mold(hit_xgb_fit)$blueprint$ptypes$predictors # hitter columns
+pitch_ptype <- extract_mold(pitch_xgb_fit)$blueprint$ptypes$predictors # pitcher columns
 
-# makes any data frame (training sample or uploaded CSV) match the training data exactly:
-# same columns, same column types, same category levels, and no Inf values
-prep_upload <- function(df, context) {
-  # any column the model expects but the file doesn't have is added as blank (TabPFN handles NA)
-  for (col in setdiff(names(context), names(df))) df[[col]] <- NA
-  # convert each column to the same type it has in the training data (outcome excluded)
-  for (col in setdiff(names(context), "made_mlb")) {
-    if (is.numeric(context[[col]]))   df[[col]] <- suppressWarnings(as.numeric(df[[col]])) # numbers stay numbers
-    if (is.character(context[[col]])) df[[col]] <- as.character(df[[col]]) # text stays text
-    if (is.logical(context[[col]]))   df[[col]] <- as.logical(df[[col]]) # TRUE/FALSE stays TRUE/FALSE
+# makes an uploaded CSV match the training data exactly: same columns and same column types
+prep_upload <- function(df, ptype) {
+  # any column the model expects but the file doesn't have is added as blank (the recipe imputes it)
+  for (col in setdiff(c(names(ptype), "playerid"), names(df))) df[[col]] <- NA
+  # convert each column to the exact type it had in training (the recipe rejects mismatches, e.g. integer vs decimal)
+  for (col in names(ptype)) {
+    if (is.integer(ptype[[col]]))        df[[col]] <- suppressWarnings(as.integer(df[[col]])) # whole numbers
+    else if (is.double(ptype[[col]]))    df[[col]] <- suppressWarnings(as.numeric(df[[col]])) # decimals
+    else if (is.character(ptype[[col]])) df[[col]] <- as.character(df[[col]]) # text
+    else if (is.logical(ptype[[col]]))   df[[col]] <- as.logical(df[[col]]) # TRUE/FALSE
   }
-  char_cols <- setdiff(names(select(context, where(is.character))), id_cols) # text predictors (Level, conference, ...)
   df |>
-    # text columns become factors with the training categories, so codes match the model
-    mutate(across(all_of(char_cols), ~ factor(.x, levels = sort(unique(context[[cur_column()]])))),
-           across(where(is.logical), as.integer), # TRUE/FALSE -> 1/0
-           across(where(is.numeric), ~ if_else(is.finite(.x), .x, NA_real_))) # Inf (divide by zero) -> NA
+    mutate(across(where(is.double), ~ if_else(is.finite(.x), .x, NA_real_))) # Inf (divide by zero) -> NA, imputed by the recipe
 }
-
-# "fitting" TabPFN just stores the training sample, so this is quick; done once when the app starts
-hit_pfn   <- tab_pfn(made_mlb ~ ., data = prep_upload(hit_context, hit_context) |> select(-any_of(id_cols))) # hitter model
-pitch_pfn <- tab_pfn(made_mlb ~ ., data = prep_upload(pitch_context, pitch_context) |> select(-any_of(id_cols))) # pitcher model
 
 get_col <- function(df, col) if (col %in% names(df)) df[[col]] else NA # a column if the file has it, else blank
 
@@ -82,7 +77,7 @@ ui <- fluidPage( # page layout of the app
              selectInput("conf", "Conference", # dropdown to pick a conference
                          choices = c("All", sort(unique(fr$conference)))), # every conference, alphabetical
              plotlyOutput("plot3", height = "600px")), # the school chart
-    tabPanel("Predict Players", # tab 4: upload players and get TabPFN odds
+    tabPanel("Predict Players", # tab 4: upload players and get XGBoost odds
              sidebarLayout( # inputs on the left, results on the right
                sidebarPanel(
                  radioButtons("ptype", "Player type", c("Hitter", "Pitcher"), inline = TRUE), # which model to use
@@ -149,16 +144,16 @@ server <- function(input, output, session) { # the app's logic: reacts to the in
              xaxis = list(title = "Players"), yaxis = list(title = "")) # axis titles (school names need none)
   })
 
-  # Predict Players: runs TabPFN on every player in the uploaded CSV
+  # Predict Players: runs XGBoost on every player in the uploaded CSV
   preds <- reactive({ # re-runs when a new file is uploaded or the player type changes
     req(input$upload) # wait until a file has been uploaded
     df <- read_csv(input$upload$datapath, show_col_types = FALSE) # the uploaded players
-    model   <- if (input$ptype == "Hitter") hit_pfn else pitch_pfn # pick the hitter or pitcher model
-    context <- if (input$ptype == "Hitter") hit_context else pitch_context # and its matching training sample
+    model <- if (input$ptype == "Hitter") hit_xgb_fit else pitch_xgb_fit # pick the hitter or pitcher model
+    ptype <- if (input$ptype == "Hitter") hit_ptype else pitch_ptype # and the columns it was trained on
 
-    # prediction takes a few seconds on a laptop, so show a progress bar while it runs
-    withProgress(message = "Running TabPFN...", {
-      probs <- augment(model, prep_upload(df, context) |> select(-any_of(id_cols)))$.pred_yes # chance of reaching the MLB
+    # show a progress bar while the model predicts
+    withProgress(message = "Running XGBoost...", {
+      probs <- predict(model, prep_upload(df, ptype), type = "prob")$.pred_yes # chance of reaching the MLB
     })
 
     # one row per uploaded player; columns the file doesn't have are left blank
