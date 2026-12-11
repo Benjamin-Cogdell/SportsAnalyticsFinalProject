@@ -14,4 +14,4 @@ Website: https://01a26309-feb2-374a-5f2f-bb188f84a4cb.share.connect.posit.cloud/
 - `FinalPresentation.pptx`: slide deck
 
 ## Data
-College stats from [The Baseball Cube](https://www.thebaseballcube.com) (Not included due to lisencing restrictions). MLB debuts from the [Chadwick Baseball Bureau register](https://github.com/chadwickbureau/register)
+College stats from [The Baseball Cube](https://www.thebaseballcube.com) (Raw .CSV's not included due to licensing restrictions). MLB debuts from the [Chadwick Baseball Bureau register](https://github.com/chadwickbureau/register)
